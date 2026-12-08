@@ -26,11 +26,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install package & dev tools
-        run: uv pip install --system ".[dev]"
+        run: |
+          uv venv
+          uv pip install ".[dev]"
       - name: Lint with ruff
-        run: ruff check src tests
+        run: .venv/bin/ruff check src tests
       - name: Run unit & isolation tests
-        run: pytest -q tests
+        run: .venv/bin/pytest -q tests
 
   build-and-push:
     name: Build & Push ghcr.io/${{ github.repository_owner }}/frenetic-warden-agent
