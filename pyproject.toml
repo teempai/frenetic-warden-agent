@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "frenetic-warden-agent"
+dynamic = ["version"]
+description = "Public, auditable read-only Shield agents (K8s posture, Tetragon eBPF bridge, in-VPC Postgres catalog posture) and customer app telemetry ASGI middleware for Frenetic Warden."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "asyncpg>=0.30.0",
+    "httpx>=0.28.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "fastapi>=0.115.0",
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+warden-posture-agent = "warden_platform.shield.posture_agent:main"
+warden-ebpf-bridge = "warden_platform.shield.tetragon_bridge:main"
+warden-pg-posture-agent = "warden_platform.shield.pg_posture_agent:main"
+
+[tool.hatch.version]
+path = "src/warden_platform/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/warden_platform"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["E501", "B008"]
