@@ -26,9 +26,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install package & dev tools
-        run: |
-          uv venv
-          uv pip install ".[dev]"
+        run: uv pip install ".[dev]"
       - name: Lint with ruff
         run: .venv/bin/ruff check src tests
       - name: Run unit & isolation tests
