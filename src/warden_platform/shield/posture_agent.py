@@ -197,13 +197,14 @@ def sanitize_k8s_snapshot(
         for rule in role.get("rules") or []:
             if not isinstance(rule, dict):
                 continue
-            clean_rules.append(
-                {
-                    "apiGroups": [str(x) for x in (rule.get("apiGroups") or [])],
-                    "resources": [str(x) for x in (rule.get("resources") or [])],
-                    "verbs": [str(x) for x in (rule.get("verbs") or [])],
-                }
-            )
+            clean_rule: dict[str, Any] = {
+                "apiGroups": [str(x) for x in (rule.get("apiGroups") or [])],
+                "resources": [str(x) for x in (rule.get("resources") or [])],
+                "verbs": [str(x) for x in (rule.get("verbs") or [])],
+            }
+            if isinstance(rule.get("resourceNames"), list) and rule["resourceNames"]:
+                clean_rule["resourceNames"] = [str(x) for x in rule["resourceNames"] if x]
+            clean_rules.append(clean_rule)
         clean_roles.append(
             {
                 "metadata": {

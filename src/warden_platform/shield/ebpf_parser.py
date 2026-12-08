@@ -116,7 +116,7 @@ def parse_tetragon_event_raw(
             return {
                 "kind": "alert",
                 "rule_id": "ebpf-unexpected-exec",
-                "severity": "CRITICAL",
+                "severity": "HIGH",
                 "title": f"Unexpected `{base}` execution inside {ns}/{pod_name}",
                 "summary": (
                     f"Tetragon eBPF detected unexpected process `{binary}` (parent `{parent_bin or 'unknown'}`) "
@@ -124,7 +124,7 @@ def parse_tetragon_event_raw(
                     + (f" Kernel action: {action}." if action else "")
                 ),
                 "fingerprint_suffix": f"ebpf-exec:{ns}:{pod_name}:{base}",
-                "recommended_containment": "enable_rollout_kill_switch",
+                "recommended_containment": "quarantine_alert_only",
                 "manifest_path": "",
                 "evidence": {
                     "namespace": ns,
@@ -246,17 +246,23 @@ def parse_tetragon_event_raw(
             and ns not in _SYSTEM_NAMESPACES
             and (not watch_namespaces or not ns or ns in watch_namespaces or ns in sbx_ns)
         ):
+            fp_low = file_path.lower()
+            is_non_secret_sa_meta = fp_low.endswith(("/ca.crt", "/namespace"))
+            read_sev = "MEDIUM" if is_non_secret_sa_meta else "CRITICAL"
+            rec_action = "quarantine_alert_only" if is_non_secret_sa_meta else (
+                "pause_sandbox" if ns in sbx_ns else "quarantine_alert_only"
+            )
             return {
                 "kind": "alert",
                 "rule_id": "ebpf-sensitive-file-read",
-                "severity": "CRITICAL",
+                "severity": read_sev,
                 "title": f"Unauthorized read of {file_path} by `{base}` in {ns}/{pod_name}",
                 "summary": (
                     f"Tetragon kernel probe (`{func}`) detected non-approved binary `{binary}` reading "
                     f"sensitive secret/token path `{file_path}` in `{ns}/{pod_name}`."
                 ),
                 "fingerprint_suffix": f"ebpf-secret-read:{ns}:{pod_name}:{base}",
-                "recommended_containment": "enable_rollout_kill_switch",
+                "recommended_containment": rec_action,
                 "manifest_path": "",
                 "evidence": {
                     "namespace": ns,
@@ -270,14 +276,15 @@ def parse_tetragon_event_raw(
             }
 
         if action.lower() in {"sigkill", "override", "kprobe_action_sigkill"}:
+            in_sbx_enforce = ns in sbx_ns
             return {
                 "kind": "alert",
                 "rule_id": "ebpf-kernel-enforcement",
-                "severity": "CRITICAL",
+                "severity": "CRITICAL" if in_sbx_enforce else "HIGH",
                 "title": f"Tetragon enforced {action} on `{base}` in {ns}/{pod_name}",
                 "summary": f"eBPF policy `{policy_name}` blocked `{binary}` via `{action}` inside `{ns}/{pod_name}`.",
                 "fingerprint_suffix": f"ebpf-enforce:{ns}:{pod_name}:{policy_name}",
-                "recommended_containment": "pause_sandbox" if ns in sbx_ns else "enable_rollout_kill_switch",
+                "recommended_containment": "pause_sandbox" if in_sbx_enforce else "quarantine_alert_only",
                 "manifest_path": "",
                 "evidence": {
                     "namespace": ns,
