@@ -326,10 +326,17 @@ def parse_tetragon_event_raw(
         return None
 
     # 3. Generic normalized runtime alert (for external tenant Falco/custom sensors)
+    # Trust boundary (1.1): lower-trust `wsen_` custom alerts NEVER self-escalate to CRITICAL
+    # and NEVER dictate `recommended_containment`; operator config + triage decide actions.
     if raw.get("rule_id") and raw.get("title"):
-        sev = str(raw.get("severity") or "HIGH").strip().upper()
-        if sev not in {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}:
-            sev = "HIGH"
+        raw_sev = str(raw.get("severity") or "HIGH").strip().upper()
+        if raw_sev not in {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}:
+            raw_sev = "HIGH"
+        sev = "HIGH" if raw_sev == "CRITICAL" else raw_sev
+        ev = dict(raw.get("evidence") or {})
+        ev["sensor_generic_alert"] = True
+        if raw_sev == "CRITICAL":
+            ev["raw_sensor_severity"] = "CRITICAL"
         return {
             "kind": "alert",
             "rule_id": str(raw["rule_id"])[:80],
@@ -337,8 +344,8 @@ def parse_tetragon_event_raw(
             "title": str(raw["title"])[:220],
             "summary": str(raw.get("summary") or raw["title"])[:1000],
             "fingerprint_suffix": str(raw.get("fingerprint") or raw["rule_id"])[:120],
-            "recommended_containment": str(raw.get("recommended_containment") or "enable_rollout_kill_switch"),
+            "recommended_containment": "",
             "manifest_path": str(raw.get("manifest_path") or ""),
-            "evidence": dict(raw.get("evidence") or {}),
+            "evidence": ev,
         }
     return None

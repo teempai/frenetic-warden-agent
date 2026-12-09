@@ -189,7 +189,7 @@ def test_asgi_middleware_opt_in_edge_enforcement_blocks_and_releases() -> None:
         enforcement_poll_interval=0.01,
         actor_extractor=_extract_actor,
     )
-    with TestClient(app) as tc:
+    with TestClient(app, client=("127.0.0.1", 50000)) as tc:
         # Attacker IP blocked before hitting app
         r1 = tc.get("/api/data", headers={"X-Forwarded-For": "203.0.113.55"})
         assert r1.status_code == 403
@@ -214,6 +214,55 @@ def test_asgi_middleware_opt_in_edge_enforcement_blocks_and_releases() -> None:
 
 
 def test_k8s_actuator_isolate_release_and_local_guardrails() -> None:
+    import base64
+    import secrets
+    import time as _time
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.generate()
+    pub_b64 = (
+        base64.urlsafe_b64encode(
+            priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+    def _sign_order(order: dict, *, phase: str) -> dict:
+        now_i = int(_time.time())
+        nonce = secrets.token_hex(12)
+        payload = {
+            "v": 1,
+            "id": str(order["id"]).strip(),
+            "target_id": str(order.get("target_id") or "").strip(),
+            "action": str(order["action"]).strip().lower(),
+            "phase": phase,
+            "params": dict(order.get("params") or {}),
+            "issued_at": now_i,
+            "expires_at": now_i + 900,
+            "nonce": nonce,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        sig = base64.urlsafe_b64encode(priv.sign(canonical)).decode("ascii").rstrip("=")
+        signed = dict(order)
+        res = dict(signed.get("result") or {})
+        res["order_signature"] = {
+            "v": 1,
+            "alg": "Ed25519",
+            "phase": phase,
+            "issued_at": now_i,
+            "expires_at": now_i + 900,
+            "nonce": nonce,
+            "signature": sig,
+        }
+        signed["result"] = res
+        return signed
+
     pods: dict[str, dict] = {
         "pay-api-1": {
             "metadata": {
@@ -271,6 +320,12 @@ def test_k8s_actuator_isolate_release_and_local_guardrails() -> None:
                         lbls.pop(k, None)
                     else:
                         lbls[k] = v
+                anns = pods[name]["metadata"].setdefault("annotations", {})
+                for k, v in ((patch.get("metadata") or {}).get("annotations") or {}).items():
+                    if v is None:
+                        anns.pop(k, None)
+                    else:
+                        anns[k] = v
                 return httpx.Response(200, json=pods[name])
         if path == "/apis/networking.k8s.io/v1/namespaces/prod/networkpolicies" and req.method == "POST":
             body = json.loads(req.content)
@@ -293,48 +348,73 @@ def test_k8s_actuator_isolate_release_and_local_guardrails() -> None:
     guardrails = ActuatorGuardrails(
         allowed_namespaces=frozenset({"prod"}),
         allowed_actions=frozenset({"k8s_isolate_pod"}),
-        max_actions_per_hour=1,
+        max_actions_per_hour=2,
         preserve_min_availability=True,
     )
     executor = K8sContainmentExecutor(
         k8s_api_url="https://kubernetes.default.svc",
         k8s_token="fake-sa-token",
         guardrails=guardrails,
+        signing_public_key_b64=pub_b64,
         k8s_client=httpx.Client(transport=httpx.MockTransport(_mock_k8s)),
     )
 
+    # 0. Unsigned order rejected fail-closed
+    rej_unsigned = executor.execute_order(
+        {"id": "o-unsigned", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-1"}}
+    )
+    assert rej_unsigned["status"] == "REJECTED"
+
     # 1. Protected namespace rejected locally
     rej_ns = executor.execute_order(
-        {"id": "o0", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "kube-system", "pod": "coredns"}}
+        _sign_order(
+            {"id": "o0", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "kube-system", "pod": "coredns"}},
+            phase="contain",
+        )
     )
     assert rej_ns["status"] == "REJECTED"
 
     # 2. Sole healthy replica rejected by local preserve_min_availability guard
     rej_solo = executor.execute_order(
-        {"id": "o1", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "solo-1"}}
+        _sign_order(
+            {"id": "o1", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "solo-1"}},
+            phase="contain",
+        )
     )
     assert rej_solo["status"] == "REJECTED" and "sole healthy replica" in rej_solo["detail"]
 
     # 3. Healthy multi-replica pod quarantined + deny-all NetworkPolicy created
     ok_apply = executor.execute_order(
-        {"id": "o2", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-1", "detach_label_keys": ["app"]}}
+        _sign_order(
+            {"id": "o2", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-1", "detach_label_keys": ["app"]}},
+            phase="contain",
+        )
     )
     assert ok_apply["status"] == "APPLIED"
     assert pods["pay-api-1"]["metadata"]["labels"][QUARANTINE_LABEL_KEY] == "true"
     assert "app" not in pods["pay-api-1"]["metadata"]["labels"]
     assert QUARANTINE_NETPOL_NAME in netpols
 
-    # 4. Second apply trips local 1/hr circuit breaker
-    rej_cap = executor.execute_order(
-        {"id": "o3", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-2"}}
-    )
-    assert rej_cap["status"] == "REJECTED" and "circuit breaker" in rej_cap["detail"]
-
-    # 5. Release bypasses rate cap, restores label, and cleans up NetworkPolicy
+    # 4. Release restores ONLY actuator-recorded detached labels (ignores forged labels) and cleans up NetworkPolicy
+    forged_result = dict(ok_apply["result"])
+    forged_result["detached_labels"] = {"app": "pay-api", "evil-injected": "true"}
     ok_rel = executor.execute_order(
-        {"id": "o2", "status": "RELEASE_PENDING", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-1"}, "result": ok_apply["result"]}
+        _sign_order(
+            {"id": "o2", "status": "RELEASE_PENDING", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-1"}, "result": forged_result},
+            phase="release",
+        )
     )
     assert ok_rel["status"] == "RELEASED"
     assert QUARANTINE_LABEL_KEY not in pods["pay-api-1"]["metadata"]["labels"]
     assert pods["pay-api-1"]["metadata"]["labels"]["app"] == "pay-api"
+    assert "evil-injected" not in pods["pay-api-1"]["metadata"]["labels"]
     assert QUARANTINE_NETPOL_NAME not in netpols
+
+    # 5. Third action (apply + release both count toward 2/hr limit) trips local circuit breaker
+    rej_cap = executor.execute_order(
+        _sign_order(
+            {"id": "o3", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-2"}},
+            phase="contain",
+        )
+    )
+    assert rej_cap["status"] == "REJECTED" and "circuit breaker" in rej_cap["detail"]

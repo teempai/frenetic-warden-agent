@@ -689,6 +689,7 @@ class WardenShieldASGIMiddleware:
         sensor_token: str = "",
         api_base_url: str = "https://api.freneticsecurity.com",
         http_client: httpx.AsyncClient | None = None,
+        telemetry_client: WardenShieldAppClient | None = None,
         sync_flush: bool = False,
         enable_enforcement: bool = False,
         actuator_token: str = "",
@@ -698,9 +699,10 @@ class WardenShieldASGIMiddleware:
         block_status_code: int = 403,
         expose_shadow_header: bool = False,
         resolve_ssrf_dns: bool = True,
+        trusted_proxies: set[str] | list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.app = app
-        self.client = WardenShieldAppClient(
+        self.client = telemetry_client or WardenShieldAppClient(
             sensor_token=sensor_token,
             api_base_url=api_base_url,
             http_client=http_client,
@@ -709,6 +711,18 @@ class WardenShieldASGIMiddleware:
         self._actor_extractor = actor_extractor
         self._block_status_code = int(block_status_code or 403)
         self._expose_shadow_header = expose_shadow_header
+        self._trusted_proxy_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        effective_proxies = (
+            ("127.0.0.0/8", "::1/128") if trusted_proxies is None else trusted_proxies
+        )
+        for raw_proxy in effective_proxies:
+            cand = str(raw_proxy or "").strip()
+            if not cand:
+                continue
+            try:
+                self._trusted_proxy_nets.append(ipaddress.ip_network(cand, strict=False))
+            except ValueError:
+                continue
         self.enforcer: WardenShieldEdgeEnforcer | None = (
             WardenShieldEdgeEnforcer(
                 actuator_token=actuator_token,
@@ -721,6 +735,28 @@ class WardenShieldASGIMiddleware:
             if enable_enforcement and actuator_token.strip()
             else None
         )
+
+    def _is_trusted_proxy(self, ip_str: str) -> bool:
+        if not self._trusted_proxy_nets or not ip_str:
+            return False
+        try:
+            addr = ipaddress.ip_address(ip_str.strip())
+        except ValueError:
+            return False
+        return any(addr in net for net in self._trusted_proxy_nets)
+
+    def _resolve_client_ip(self, peer_ip: str, req_headers: dict[str, str]) -> str:
+        """Trust X-Forwarded-For ONLY when peer_ip is a configured trusted proxy, walking right-to-left."""
+        if not peer_ip or not self._is_trusted_proxy(peer_ip):
+            return peer_ip
+        raw_xff = req_headers.get("x-forwarded-for") or ""
+        if not raw_xff:
+            return peer_ip
+        hops = [h.strip() for h in raw_xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if not self._is_trusted_proxy(hop):
+                return hop
+        return hops[0] if hops else peer_ip
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or (not self.client.sensor_token and self.enforcer is None):
@@ -737,16 +773,13 @@ class WardenShieldASGIMiddleware:
             else str(raw_qs)
         )
         client_info = scope.get("client")
-        source_ip = str(client_info[0]) if isinstance(client_info, (tuple, list)) and client_info else ""
+        peer_ip = str(client_info[0]) if isinstance(client_info, (tuple, list)) and client_info else ""
         req_headers: dict[str, str] = {}
         for k, v in scope.get("headers") or ():
             hk = k.decode("latin-1", errors="ignore").lower()
             hv = v.decode("latin-1", errors="ignore")
             req_headers[hk] = hv
-        if "x-forwarded-for" in req_headers:
-            first_ip = req_headers["x-forwarded-for"].split(",")[0].strip()
-            if first_ip:
-                source_ip = first_ip
+        source_ip = self._resolve_client_ip(peer_ip, req_headers)
 
         actor_id = ""
         if self._actor_extractor is not None:

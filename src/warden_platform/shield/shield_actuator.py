@@ -20,6 +20,8 @@ Security & Safety Guarantees:
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import re
@@ -34,6 +36,8 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 try:
     from warden_platform import __version__ as _PKG_VERSION
@@ -50,7 +54,98 @@ _K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 
 QUARANTINE_LABEL_KEY = "warden.freneticsecurity.com/quarantined"
 QUARANTINE_ORDER_ANNOTATION = "warden.freneticsecurity.com/quarantine-order"
+QUARANTINE_DETACHED_LABELS_ANNOTATION = "warden.freneticsecurity.com/detached-labels"
 QUARANTINE_NETPOL_NAME = "warden-quarantine-deny-all"
+
+_DANGEROUS_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        "ALL",
+        "SYS_ADMIN",
+        "NET_ADMIN",
+        "SYS_PTRACE",
+        "SYS_MODULE",
+        "DAC_OVERRIDE",
+        "SETUID",
+        "SETGID",
+        "NET_RAW",
+    }
+)
+
+
+def _b64url_decode(raw: str) -> bytes:
+    s = (raw or "").strip()
+    pad = "=" * ((4 - (len(s) % 4)) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
+def verify_signed_order(
+    public_key_b64: str,
+    order: dict[str, Any],
+    *,
+    now_epoch: int | None = None,
+) -> tuple[bool, str, str]:
+    """Verify Ed25519 signature on a containment order; returns `(ok, error_reason, nonce)`."""
+    if not (public_key_b64 or "").strip():
+        return False, "Missing local WARDEN_ACTUATOR_PUBLIC_KEY (fail-closed).", ""
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(_b64url_decode(public_key_b64))
+    except Exception:
+        return False, "Invalid local WARDEN_ACTUATOR_PUBLIC_KEY (fail-closed).", ""
+
+    sig_env = order.get("order_signature")
+    if not isinstance(sig_env, dict):
+        res = order.get("result")
+        if isinstance(res, dict) and isinstance(res.get("order_signature"), dict):
+            sig_env = res["order_signature"]
+    if not isinstance(sig_env, dict):
+        return False, "Refused unsigned containment order (missing Ed25519 signature).", ""
+    if sig_env.get("alg") != "Ed25519" or int(sig_env.get("v") or 0) != 1:
+        return False, "Unsupported containment order signature algorithm or version.", ""
+
+    expected_phase = "release" if str(order.get("status") or "").upper() == "RELEASE_PENDING" else "contain"
+    sig_phase = str(sig_env.get("phase") or "").strip().lower()
+    if sig_phase != expected_phase:
+        return False, f"Order signature phase {sig_phase!r} mismatches status phase {expected_phase!r}.", ""
+
+    try:
+        issued_at = int(sig_env["issued_at"])
+        expires_at = int(sig_env["expires_at"])
+        nonce = str(sig_env["nonce"]).strip()
+        sig_bytes = _b64url_decode(str(sig_env["signature"]))
+    except Exception:
+        return False, "Malformed containment order signature envelope.", ""
+
+    if not nonce or len(sig_bytes) != 64:
+        return False, "Malformed containment order nonce or signature bytes.", ""
+
+    now = int(time.time()) if now_epoch is None else int(now_epoch)
+    if issued_at > now + 60:
+        return False, "Containment order signature issued_at is in the future.", ""
+    if now > expires_at:
+        return False, "Containment order signature has expired.", ""
+
+    canonical = json.dumps(
+        {
+            "v": 1,
+            "id": str(order.get("id") or "").strip(),
+            "target_id": str(order.get("target_id") or "").strip(),
+            "action": str(order.get("action") or "").strip().lower(),
+            "phase": expected_phase,
+            "params": dict(order.get("params") or {}),
+            "issued_at": issued_at,
+            "expires_at": expires_at,
+            "nonce": nonce,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        pub.verify(sig_bytes, canonical)
+    except InvalidSignature:
+        return False, "Containment order Ed25519 signature verification failed.", ""
+    except Exception:
+        return False, "Containment order Ed25519 signature verification error.", ""
+    return True, "", nonce
 
 PROTECTED_NAMESPACES: frozenset[str] = frozenset(
     {
@@ -99,15 +194,43 @@ def _pod_owner_rs_uid(pod: dict[str, Any]) -> str:
     return ""
 
 
+def _image_is_unpinned_or_latest(image: str) -> bool:
+    img = (image or "").strip()
+    if not img:
+        return True
+    if "@sha256:" in img:
+        return False
+    last_seg = img.rsplit("/", 1)[-1]
+    if ":" not in last_seg:
+        return True
+    tag = last_seg.rsplit(":", 1)[-1].strip().lower()
+    return not tag or tag == "latest"
+
+
 def _template_has_critical_violation(pod_spec: dict[str, Any]) -> bool:
-    for c in pod_spec.get("containers") or []:
+    if (
+        pod_spec.get("hostNetwork") is True
+        or pod_spec.get("hostPID") is True
+        or pod_spec.get("hostIPC") is True
+    ):
+        return True
+    all_containers = (
+        list(pod_spec.get("containers") or [])
+        + list(pod_spec.get("initContainers") or [])
+        + list(pod_spec.get("ephemeralContainers") or [])
+    )
+    if not all_containers:
+        return True
+    for c in all_containers:
         if not isinstance(c, dict):
             continue
         sc = c.get("securityContext") or {}
-        if sc.get("privileged") is True:
+        if sc.get("privileged") is True or sc.get("allowPrivilegeEscalation") is True:
             return True
-        img = str(c.get("image") or "").strip()
-        if img.endswith(":latest"):
+        caps = (sc.get("capabilities") or {}).get("add") or []
+        if any(str(cap).strip().upper() in _DANGEROUS_CAPABILITIES for cap in caps):
+            return True
+        if _image_is_unpinned_or_latest(str(c.get("image") or "")):
             return True
     return False
 
@@ -153,16 +276,33 @@ class ActuatorGuardrails:
             )
         return None
 
-    def validate_release(self, *, action: str, namespace: str) -> str | None:
-        """Release/undo orders bypass the hourly rate cap but still enforce namespace allowlist."""
+    def validate_release(
+        self,
+        *,
+        action: str,
+        namespace: str,
+        now: float | None = None,
+    ) -> str | None:
+        """Release/undo orders enforce allowed_actions, namespace allowlist, AND hourly rate cap."""
         act = (action or "").strip().lower()
         ns = (namespace or "").strip().lower()
         if act not in SUPPORTED_K8S_ACTIONS:
             return f"Unsupported K8s actuator action {act!r}."
+        if act not in self.allowed_actions:
+            return f"Action {act!r} is not permitted by local WARDEN_ALLOWED_ACTIONS."
         if not _valid_k8s_name(ns) or ns in PROTECTED_NAMESPACES:
             return f"Refusing release on protected or invalid namespace {ns!r}."
         if not self.allowed_namespaces or ns not in self.allowed_namespaces:
             return f"Namespace {ns!r} is not in local WARDEN_ALLOWED_NAMESPACES."
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - 3600.0
+        while self._apply_timestamps and self._apply_timestamps[0] < cutoff:
+            self._apply_timestamps.popleft()
+        if self.max_actions_per_hour > 0 and len(self._apply_timestamps) >= self.max_actions_per_hour:
+            return (
+                f"Local circuit breaker tripped ({len(self._apply_timestamps)}/{self.max_actions_per_hour} "
+                f"containment/release actions executed in the last hour)."
+            )
         return None
 
     def record_apply(self, now: float | None = None) -> None:
@@ -178,12 +318,17 @@ class K8sContainmentExecutor:
         k8s_api_url: str,
         k8s_token: str,
         guardrails: ActuatorGuardrails,
+        signing_public_key_b64: str = "",
+        require_signature: bool = True,
         k8s_client: httpx.Client | None = None,
         verify: ssl.SSLContext | bool = True,
     ) -> None:
         self.k8s_api_url = k8s_api_url.rstrip("/")
         self.k8s_token = k8s_token
         self.guardrails = guardrails
+        self.signing_public_key_b64 = (signing_public_key_b64 or "").strip()
+        self.require_signature = bool(require_signature)
+        self._seen_nonces: dict[str, int] = {}
         self._injected_client = k8s_client
         self._verify = verify
 
@@ -201,7 +346,33 @@ class K8sContainmentExecutor:
         return httpx.Client(timeout=20.0, verify=self._verify, follow_redirects=False), True
 
     def execute_order(self, order: dict[str, Any]) -> dict[str, Any]:
-        """Execute one dispatched or release-pending containment order and return an ack payload."""
+        """Verify Ed25519 signature, check local guardrails, and execute one K8s containment order."""
+        if self.require_signature:
+            sig_ok, sig_err, nonce = verify_signed_order(self.signing_public_key_b64, order)
+            if not sig_ok:
+                return {
+                    "status": "REJECTED",
+                    "detail": sig_err,
+                    "result": {"signature_rejection": sig_err},
+                }
+            now_i = int(time.time())
+            # Prune expired nonces and reject replays
+            expired_keys = [k for k, exp in self._seen_nonces.items() if exp < now_i]
+            for k in expired_keys:
+                self._seen_nonces.pop(k, None)
+            if nonce in self._seen_nonces:
+                msg = "Refused replayed containment order nonce."
+                return {
+                    "status": "REJECTED",
+                    "detail": msg,
+                    "result": {"signature_rejection": msg},
+                }
+            sig_env = order.get("order_signature") or (order.get("result") or {}).get("order_signature") or {}
+            exp_ts = int(sig_env.get("expires_at") or (now_i + 900))
+            if len(self._seen_nonces) >= 4096:
+                self._seen_nonces.pop(next(iter(self._seen_nonces)))
+            self._seen_nonces[nonce] = exp_ts
+
         order_id = str(order.get("id") or "")
         status = str(order.get("status") or "").upper()
         action = str(order.get("action") or "").strip().lower()
@@ -226,12 +397,14 @@ class K8sContainmentExecutor:
         try:
             if action == "k8s_isolate_pod":
                 if is_release:
-                    return self._release_pod_quarantine(
+                    res = self._release_pod_quarantine(
                         client,
                         namespace=namespace,
                         pod_name=str(params.get("pod") or "").strip().lower(),
-                        prior_result=prior_result,
                     )
+                    if res["status"] == "RELEASED":
+                        self.guardrails.record_apply()
+                    return res
                 res = self._apply_pod_quarantine(
                     client,
                     order_id=order_id,
@@ -246,6 +419,7 @@ class K8sContainmentExecutor:
 
             if action == "k8s_rollback_deployment":
                 if is_release:
+                    self.guardrails.record_apply()
                     return {
                         "status": "RELEASED",
                         "detail": "Deployment rollback order acknowledged as released (reconcile via GitOps if desired).",
@@ -268,11 +442,14 @@ class K8sContainmentExecutor:
                     or ""
                 ).strip().lower()
                 if is_release:
-                    return self._release_cilium_virtual_patch(
+                    res = self._release_cilium_virtual_patch(
                         client,
                         namespace=namespace,
                         policy_name=policy_name,
                     )
+                    if res["status"] == "RELEASED":
+                        self.guardrails.record_apply()
+                    return res
                 res = self._apply_cilium_virtual_patch(
                     client,
                     namespace=namespace,
@@ -373,7 +550,12 @@ class K8sContainmentExecutor:
         patch_body = {
             "metadata": {
                 "labels": label_patch,
-                "annotations": {QUARANTINE_ORDER_ANNOTATION: order_id},
+                "annotations": {
+                    QUARANTINE_ORDER_ANNOTATION: order_id,
+                    QUARANTINE_DETACHED_LABELS_ANNOTATION: json.dumps(
+                        detached_labels, sort_keys=True, separators=(",", ":")
+                    ),
+                },
             }
         }
         r_patch = client.patch(
@@ -437,7 +619,6 @@ class K8sContainmentExecutor:
         *,
         namespace: str,
         pod_name: str,
-        prior_result: dict[str, Any],
     ) -> dict[str, Any]:
         if not _valid_k8s_name(pod_name):
             return {
@@ -448,24 +629,61 @@ class K8sContainmentExecutor:
         ns_q = quote(namespace, safe="")
         pod_q = quote(pod_name, safe="")
         pod_url = f"{self.k8s_api_url}/api/v1/namespaces/{ns_q}/pods/{pod_q}"
-        label_patch: dict[str, str | None] = {QUARANTINE_LABEL_KEY: None}
-        detached = prior_result.get("detached_labels")
-        if isinstance(detached, dict):
-            for k, v in detached.items():
-                label_patch[str(k)] = str(v)
-        r_patch = client.patch(
-            pod_url,
-            headers=self._headers("application/strategic-merge-patch+json"),
-            json={
-                "metadata": {
-                    "labels": label_patch,
-                    "annotations": {QUARANTINE_ORDER_ANNOTATION: None},
-                }
-            },
-        )
-        pod_missing = r_patch.status_code == 404
+
+        # Security boundary (1.3): verify pod was actually quarantined by this actuator and
+        # restore ONLY labels recorded by this actuator in the pod's own annotation at quarantine time.
+        r_pod = client.get(pod_url, headers=self._headers())
+        pod_missing = r_pod.status_code == 404
         if not pod_missing:
-            r_patch.raise_for_status()
+            r_pod.raise_for_status()
+            pod = r_pod.json() or {}
+            meta = pod.get("metadata") or {}
+            pod_labels = meta.get("labels") or {}
+            pod_annotations = meta.get("annotations") or {}
+            if (
+                str(pod_labels.get(QUARANTINE_LABEL_KEY) or "") != "true"
+                or not str(pod_annotations.get(QUARANTINE_ORDER_ANNOTATION) or "").strip()
+            ):
+                msg = (
+                    f"Refused releasing `{namespace}/{pod_name}`: pod does not carry active "
+                    f"Warden quarantine label/annotation."
+                )
+                return {
+                    "status": "REJECTED",
+                    "detail": msg,
+                    "result": {"guardrail_rejection": msg},
+                }
+
+            label_patch: dict[str, str | None] = {QUARANTINE_LABEL_KEY: None}
+            raw_saved = pod_annotations.get(QUARANTINE_DETACHED_LABELS_ANNOTATION)
+            if isinstance(raw_saved, str) and raw_saved.strip():
+                try:
+                    saved_labels = json.loads(raw_saved)
+                except Exception:
+                    saved_labels = {}
+                if isinstance(saved_labels, dict):
+                    for k, v in saved_labels.items():
+                        ks = str(k).strip()
+                        if ks and ks != QUARANTINE_LABEL_KEY and isinstance(v, str):
+                            label_patch[ks] = v
+
+            r_patch = client.patch(
+                pod_url,
+                headers=self._headers("application/strategic-merge-patch+json"),
+                json={
+                    "metadata": {
+                        "labels": label_patch,
+                        "annotations": {
+                            QUARANTINE_ORDER_ANNOTATION: None,
+                            QUARANTINE_DETACHED_LABELS_ANNOTATION: None,
+                        },
+                    }
+                },
+            )
+            if r_patch.status_code == 404:
+                pod_missing = True
+            else:
+                r_patch.raise_for_status()
 
         # Clean up deny-all NetworkPolicy if zero quarantined pods remain in this namespace
         netpol_deleted = False
@@ -561,14 +779,25 @@ class K8sContainmentExecutor:
                 candidates.append((rev, tmpl))
 
         candidates.sort(key=lambda pair: pair[0], reverse=True)
-        # Prefer the most recent prior revision without privileged / :latest violations
+        # Fail closed (1.3): select ONLY a prior revision that passes every critical security gate.
         chosen: tuple[int, dict[str, Any]] | None = None
         for rev, tmpl in candidates:
             if not _template_has_critical_violation(tmpl.get("spec") or {}):
                 chosen = (rev, tmpl)
                 break
         if chosen is None and candidates:
-            chosen = candidates[0]
+            msg = (
+                f"Refused rolling back `{namespace}/{deployment_name}`: none of {len(candidates)} "
+                f"prior ReplicaSet revision(s) passed critical security gates (privileged/host*/caps/:latest)."
+            )
+            return {
+                "status": "REJECTED",
+                "detail": msg,
+                "result": {
+                    "current_revision": current_rev,
+                    "guardrail_rejection": msg,
+                },
+            }
         if chosen is None:
             return {
                 "status": "FAILED",
@@ -801,9 +1030,21 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     api_base_url = os.environ.get("WARDEN_API_BASE_URL", "https://api.freneticsecurity.com").strip()
+    if not api_base_url.lower().startswith("https://"):
+        logger.error("WARDEN_API_BASE_URL must use https:// (got %r).", api_base_url)
+        sys.exit(2)
     actuator_token = os.environ.get("WARDEN_ACTUATOR_TOKEN", "").strip()
     if not actuator_token or not actuator_token.startswith("wact_"):
         logger.error("WARDEN_ACTUATOR_TOKEN (wact_...) is required.")
+        sys.exit(2)
+    signing_pub_key = os.environ.get("WARDEN_ACTUATOR_PUBLIC_KEY", "").strip()
+    if not signing_pub_key:
+        logger.error("WARDEN_ACTUATOR_PUBLIC_KEY (base64url Ed25519 public key) is required.")
+        sys.exit(2)
+    try:
+        Ed25519PublicKey.from_public_bytes(_b64url_decode(signing_pub_key))
+    except Exception:
+        logger.error("WARDEN_ACTUATOR_PUBLIC_KEY is not a valid Ed25519 public key.")
         sys.exit(2)
 
     allowed_ns = frozenset(
@@ -848,6 +1089,8 @@ def main() -> None:
         k8s_api_url=k8s_api_url,
         k8s_token=k8s_token,
         guardrails=guardrails,
+        signing_public_key_b64=signing_pub_key,
+        require_signature=True,
         verify=verify,
     )
     ActuatorRunner(
