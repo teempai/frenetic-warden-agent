@@ -18,7 +18,7 @@ Everything that runs inside your Kubernetes cluster, private VPC, or application
 Published publicly from this repository with multi-arch manifests (`linux/amd64` and `linux/arm64`) and GitHub SLSA build provenance attestations:
 
 ```bash
-ghcr.io/teempai/frenetic-warden-agent:v0.3.0
+ghcr.io/teempai/frenetic-warden-agent:v0.3.1
 ```
 
 Deploy to any Kubernetes cluster (UKS, EKS, GKE, AKS, or bare-metal) with 1 command via the [Frenetic Warden CLI](https://github.com/teempai/frenetic-warden-cli):

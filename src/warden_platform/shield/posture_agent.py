@@ -27,7 +27,7 @@ import httpx
 try:
     from warden_platform import __version__ as _PKG_VERSION
 except Exception:
-    _PKG_VERSION = "0.3.0"
+    _PKG_VERSION = "0.3.1"
 
 __version__ = os.environ.get("WARDEN_AGENT_VERSION", _PKG_VERSION)
 

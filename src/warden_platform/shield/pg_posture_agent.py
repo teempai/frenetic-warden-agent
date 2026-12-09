@@ -32,7 +32,12 @@ import httpx
 
 logger = logging.getLogger("warden_platform.shield.pg_posture_agent")
 
-_AGENT_VERSION = os.environ.get("WARDEN_AGENT_VERSION", "0.3.0")
+try:
+    from warden_platform import __version__ as _PKG_VERSION
+except Exception:
+    _PKG_VERSION = "0.3.1"
+
+_AGENT_VERSION = os.environ.get("WARDEN_AGENT_VERSION", _PKG_VERSION)
 
 
 def _is_private_ip(ip_str: str) -> bool | None:
@@ -98,14 +103,20 @@ async def collect_local_pg_posture_snapshot(
 
         tables_to_check = [t.strip() for t in (expected_rls_tables or []) if t.strip()]
         if not tables_to_check:
-            # Auto-discover tenant-scoped tables in `public` that declare a `tenant_id` column
+            # Auto-discover tenant-scoped tables in `public` declaring a `tenant_id` column.
+            # Query `pg_class`/`pg_attribute` (not `information_schema.columns`, which hides
+            # tables from zero-SELECT metadata-only roles).
             auto_rows = await conn.fetch(
                 """
-                SELECT DISTINCT table_name
-                FROM information_schema.columns
-                WHERE table_schema = 'public'
-                  AND column_name = 'tenant_id'
-                ORDER BY table_name ASC
+                SELECT DISTINCT c.relname AS table_name
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = c.oid
+                WHERE n.nspname = 'public'
+                  AND c.relkind IN ('r', 'p')
+                  AND a.attname = 'tenant_id'
+                  AND NOT a.attisdropped
+                ORDER BY c.relname ASC
                 """
             )
             tables_to_check = [str(r["table_name"]) for r in auto_rows]
