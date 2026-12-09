@@ -18,6 +18,12 @@ from warden_platform.shield.app_middleware import (
 )
 from warden_platform.shield.ebpf_parser import parse_tetragon_event_raw
 from warden_platform.shield.posture_agent import sanitize_k8s_snapshot
+from warden_platform.shield.shield_actuator import (
+    QUARANTINE_LABEL_KEY,
+    QUARANTINE_NETPOL_NAME,
+    ActuatorGuardrails,
+    K8sContainmentExecutor,
+)
 from warden_platform.shield.tetragon_bridge import filter_raw_tetragon_lines
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -146,3 +152,189 @@ def test_asgi_middleware_emits_zero_body_metadata_events() -> None:
     assert ev["event_type"] == "app_event"
     assert ev["category"] == "resource_enum_404"
     assert ev["status_code"] == 404
+
+
+def test_asgi_middleware_opt_in_edge_enforcement_blocks_and_releases() -> None:
+    rules_state: dict[str, list[dict]] = {
+        "blocked_ips": [{"value": "203.0.113.55", "order_id": "ord-ip-1"}],
+        "blocked_actors": [{"value": "stolen-user", "order_id": "ord-act-1"}],
+    }
+
+    def _mock_warden(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/infra/actuator/edge-rules":
+            assert req.headers.get("x-warden-actuator-token") == "wact_test_999"
+            return httpx.Response(200, json=rules_state)
+        return httpx.Response(200, json={"app_events_ingested": 1})
+
+    app = FastAPI()
+
+    @app.get("/api/data")
+    async def _data() -> dict:
+        return {"ok": True}
+
+    def _extract_actor(scope: dict) -> str:
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"x-user-id":
+                return v.decode("ascii", errors="ignore")
+        return ""
+
+    app.add_middleware(
+        WardenShieldASGIMiddleware,
+        sensor_token="wsen_test_123",
+        api_base_url="https://api.freneticsecurity.com",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_warden)),
+        sync_flush=True,
+        enable_enforcement=True,
+        actuator_token="wact_test_999",
+        enforcement_poll_interval=0.01,
+        actor_extractor=_extract_actor,
+    )
+    with TestClient(app) as tc:
+        # Attacker IP blocked before hitting app
+        r1 = tc.get("/api/data", headers={"X-Forwarded-For": "203.0.113.55"})
+        assert r1.status_code == 403
+        assert r1.headers.get("x-warden-contained") == "true"
+        assert r1.json()["order_id"] == "ord-ip-1"
+
+        # Compromised actor blocked
+        r2 = tc.get("/api/data", headers={"X-Forwarded-For": "198.51.100.10", "X-User-Id": "stolen-user"})
+        assert r2.status_code == 403
+        assert r2.json()["order_id"] == "ord-act-1"
+
+        # Normal user passes cleanly
+        r3 = tc.get("/api/data", headers={"X-Forwarded-For": "198.51.100.10", "X-User-Id": "alice"})
+        assert r3.status_code == 200 and r3.json() == {"ok": True}
+
+        # Release removes rules -> attacker IP unblocked after refresh
+        rules_state["blocked_ips"] = []
+        import time as _t
+        _t.sleep(0.02)
+        r4 = tc.get("/api/data", headers={"X-Forwarded-For": "203.0.113.55"})
+        assert r4.status_code == 200
+
+
+def test_k8s_actuator_isolate_release_and_local_guardrails() -> None:
+    pods: dict[str, dict] = {
+        "pay-api-1": {
+            "metadata": {
+                "name": "pay-api-1",
+                "namespace": "prod",
+                "labels": {"app": "pay-api"},
+                "ownerReferences": [{"kind": "ReplicaSet", "uid": "rs-1"}],
+            },
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+        },
+        "pay-api-2": {
+            "metadata": {
+                "name": "pay-api-2",
+                "namespace": "prod",
+                "labels": {"app": "pay-api"},
+                "ownerReferences": [{"kind": "ReplicaSet", "uid": "rs-1"}],
+            },
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+        },
+        "solo-1": {
+            "metadata": {
+                "name": "solo-1",
+                "namespace": "prod",
+                "labels": {"app": "solo"},
+                "ownerReferences": [{"kind": "ReplicaSet", "uid": "rs-solo"}],
+            },
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+        },
+    }
+    netpols: dict[str, dict] = {}
+
+    def _mock_k8s(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path == "/api/v1/namespaces/prod/pods" and req.method == "GET":
+            sel = req.url.params.get("labelSelector", "")
+            items = list(pods.values())
+            if sel == f"{QUARANTINE_LABEL_KEY}=true":
+                items = [
+                    p
+                    for p in items
+                    if (p["metadata"].get("labels") or {}).get(QUARANTINE_LABEL_KEY) == "true"
+                ]
+            return httpx.Response(200, json={"items": items})
+        if path.startswith("/api/v1/namespaces/prod/pods/"):
+            name = path.rsplit("/", 1)[-1]
+            if name not in pods:
+                return httpx.Response(404)
+            if req.method == "GET":
+                return httpx.Response(200, json=pods[name])
+            if req.method == "PATCH":
+                patch = json.loads(req.content)
+                lbls = pods[name]["metadata"].setdefault("labels", {})
+                for k, v in ((patch.get("metadata") or {}).get("labels") or {}).items():
+                    if v is None:
+                        lbls.pop(k, None)
+                    else:
+                        lbls[k] = v
+                return httpx.Response(200, json=pods[name])
+        if path == "/apis/networking.k8s.io/v1/namespaces/prod/networkpolicies" and req.method == "POST":
+            body = json.loads(req.content)
+            netpols[body["metadata"]["name"]] = body
+            return httpx.Response(201, json=body)
+        if path == f"/apis/networking.k8s.io/v1/namespaces/prod/networkpolicies/{QUARANTINE_NETPOL_NAME}":
+            if req.method == "GET":
+                if QUARANTINE_NETPOL_NAME in netpols:
+                    return httpx.Response(200, json=netpols[QUARANTINE_NETPOL_NAME])
+                return httpx.Response(404)
+            if req.method == "PUT":
+                body = json.loads(req.content)
+                netpols[QUARANTINE_NETPOL_NAME] = body
+                return httpx.Response(200, json=body)
+            if req.method == "DELETE":
+                netpols.pop(QUARANTINE_NETPOL_NAME, None)
+                return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    guardrails = ActuatorGuardrails(
+        allowed_namespaces=frozenset({"prod"}),
+        allowed_actions=frozenset({"k8s_isolate_pod"}),
+        max_actions_per_hour=1,
+        preserve_min_availability=True,
+    )
+    executor = K8sContainmentExecutor(
+        k8s_api_url="https://kubernetes.default.svc",
+        k8s_token="fake-sa-token",
+        guardrails=guardrails,
+        k8s_client=httpx.Client(transport=httpx.MockTransport(_mock_k8s)),
+    )
+
+    # 1. Protected namespace rejected locally
+    rej_ns = executor.execute_order(
+        {"id": "o0", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "kube-system", "pod": "coredns"}}
+    )
+    assert rej_ns["status"] == "REJECTED"
+
+    # 2. Sole healthy replica rejected by local preserve_min_availability guard
+    rej_solo = executor.execute_order(
+        {"id": "o1", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "solo-1"}}
+    )
+    assert rej_solo["status"] == "REJECTED" and "sole healthy replica" in rej_solo["detail"]
+
+    # 3. Healthy multi-replica pod quarantined + deny-all NetworkPolicy created
+    ok_apply = executor.execute_order(
+        {"id": "o2", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-1", "detach_label_keys": ["app"]}}
+    )
+    assert ok_apply["status"] == "APPLIED"
+    assert pods["pay-api-1"]["metadata"]["labels"][QUARANTINE_LABEL_KEY] == "true"
+    assert "app" not in pods["pay-api-1"]["metadata"]["labels"]
+    assert QUARANTINE_NETPOL_NAME in netpols
+
+    # 4. Second apply trips local 1/hr circuit breaker
+    rej_cap = executor.execute_order(
+        {"id": "o3", "status": "DISPATCHED", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-2"}}
+    )
+    assert rej_cap["status"] == "REJECTED" and "circuit breaker" in rej_cap["detail"]
+
+    # 5. Release bypasses rate cap, restores label, and cleans up NetworkPolicy
+    ok_rel = executor.execute_order(
+        {"id": "o2", "status": "RELEASE_PENDING", "action": "k8s_isolate_pod", "params": {"namespace": "prod", "pod": "pay-api-1"}, "result": ok_apply["result"]}
+    )
+    assert ok_rel["status"] == "RELEASED"
+    assert QUARANTINE_LABEL_KEY not in pods["pay-api-1"]["metadata"]["labels"]
+    assert pods["pay-api-1"]["metadata"]["labels"]["app"] == "pay-api"
+    assert QUARANTINE_NETPOL_NAME not in netpols

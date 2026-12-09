@@ -24,6 +24,7 @@ dev = [
 warden-posture-agent = "warden_platform.shield.posture_agent:main"
 warden-ebpf-bridge = "warden_platform.shield.tetragon_bridge:main"
 warden-pg-posture-agent = "warden_platform.shield.pg_posture_agent:main"
+warden-shield-actuator = "warden_platform.shield.shield_actuator:main"
 
 [tool.hatch.version]
 path = "src/warden_platform/__init__.py"
