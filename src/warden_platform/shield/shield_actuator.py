@@ -38,7 +38,7 @@ import httpx
 try:
     from warden_platform import __version__ as _PKG_VERSION
 except Exception:
-    _PKG_VERSION = "0.3.2"
+    _PKG_VERSION = "0.3.3"
 
 __version__ = os.environ.get("WARDEN_AGENT_VERSION", _PKG_VERSION)
 
@@ -71,8 +71,10 @@ SUPPORTED_K8S_ACTIONS: frozenset[str] = frozenset(
     {
         "k8s_isolate_pod",
         "k8s_rollback_deployment",
+        "k8s_cilium_virtual_patch",
     }
 )
+VIRTUAL_PATCH_POLICY_PREFIX = "warden-vp-"
 
 
 def _valid_k8s_name(val: str) -> bool:
@@ -253,6 +255,29 @@ class K8sContainmentExecutor:
                     client,
                     namespace=namespace,
                     deployment_name=str(params.get("deployment") or "").strip().lower(),
+                )
+                if res["status"] == "APPLIED":
+                    self.guardrails.record_apply()
+                return res
+
+            if action == "k8s_cilium_virtual_patch":
+                policy_name = str(
+                    params.get("policy_name")
+                    or ((params.get("manifest") or {}).get("metadata") or {}).get("name")
+                    or prior_result.get("policy_name")
+                    or ""
+                ).strip().lower()
+                if is_release:
+                    return self._release_cilium_virtual_patch(
+                        client,
+                        namespace=namespace,
+                        policy_name=policy_name,
+                    )
+                res = self._apply_cilium_virtual_patch(
+                    client,
+                    namespace=namespace,
+                    policy_name=policy_name,
+                    manifest=dict(params.get("manifest") or {}),
                 )
                 if res["status"] == "APPLIED":
                     self.guardrails.record_apply()
@@ -577,6 +602,110 @@ class K8sContainmentExecutor:
                 "deployment": deployment_name,
                 "from_revision": current_rev,
                 "to_revision": target_rev,
+            },
+        }
+
+    def _apply_cilium_virtual_patch(
+        self,
+        client: httpx.Client,
+        *,
+        namespace: str,
+        policy_name: str,
+        manifest: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Upsert a Warden-managed Cilium L7 `CiliumNetworkPolicy` strictly inside `namespace`."""
+        if not policy_name.startswith(VIRTUAL_PATCH_POLICY_PREFIX) or not _valid_k8s_name(policy_name):
+            msg = f"Refused Cilium virtual patch `{policy_name!r}`: must start with `{VIRTUAL_PATCH_POLICY_PREFIX}`."
+            return {"status": "REJECTED", "detail": msg, "result": {"guardrail_rejection": msg}}
+        if str(manifest.get("apiVersion") or "") != "cilium.io/v2" or str(manifest.get("kind") or "") != "CiliumNetworkPolicy":
+            msg = "Cilium virtual patch manifest must be `cilium.io/v2` `CiliumNetworkPolicy`."
+            return {"status": "REJECTED", "detail": msg, "result": {"guardrail_rejection": msg}}
+        meta = dict(manifest.get("metadata") or {})
+        spec = manifest.get("spec")
+        if not isinstance(spec, dict):
+            msg = "Cilium virtual patch manifest missing `spec`."
+            return {"status": "REJECTED", "detail": msg, "result": {"guardrail_rejection": msg}}
+        # Enforce local safety invariants before calling Kubernetes API
+        if isinstance(spec.get("egressDeny"), list) and spec["egressDeny"] and not spec.get("egress"):
+            msg = "Refused Cilium policy with `egressDeny` and no explicit `egress` allow rule."
+            return {"status": "REJECTED", "detail": msg, "result": {"guardrail_rejection": msg}}
+        if "ingress" in spec and isinstance(spec["ingress"], list) and len(spec["ingress"]) == 0:
+            msg = "Refused Cilium policy with invalid empty `ingress: []`."
+            return {"status": "REJECTED", "detail": msg, "result": {"guardrail_rejection": msg}}
+
+        meta["name"] = policy_name
+        meta["namespace"] = namespace
+        labels = dict(meta.get("labels") or {})
+        labels["app.kubernetes.io/managed-by"] = "frenetic-warden-actuator"
+        meta["labels"] = labels
+        body = {
+            "apiVersion": "cilium.io/v2",
+            "kind": "CiliumNetworkPolicy",
+            "metadata": meta,
+            "spec": spec,
+        }
+
+        ns_q = quote(namespace, safe="")
+        pol_q = quote(policy_name, safe="")
+        col_url = f"{self.k8s_api_url}/apis/cilium.io/v2/namespaces/{ns_q}/ciliumnetworkpolicies"
+        item_url = f"{col_url}/{pol_q}"
+
+        r_get = client.get(item_url, headers=self._headers())
+        if r_get.status_code == 404:
+            r_post = client.post(col_url, headers=self._headers(), json=body)
+            r_post.raise_for_status()
+            action_verb = "Created"
+        elif r_get.status_code == 200:
+            existing = r_get.json() or {}
+            rv = str((existing.get("metadata") or {}).get("resourceVersion") or "")
+            if rv:
+                body["metadata"]["resourceVersion"] = rv
+            r_put = client.put(item_url, headers=self._headers(), json=body)
+            r_put.raise_for_status()
+            action_verb = "Updated"
+        else:
+            r_get.raise_for_status()
+            action_verb = "Applied"
+
+        vp_mode = str(labels.get("warden.freneticsecurity.com/vp-mode") or "shadow")
+        return {
+            "status": "APPLIED",
+            "detail": f"{action_verb} Cilium L7 virtual patch `{namespace}/{policy_name}` (mode={vp_mode}).",
+            "result": {
+                "namespace": namespace,
+                "policy_name": policy_name,
+                "vp_mode": vp_mode,
+            },
+        }
+
+    def _release_cilium_virtual_patch(
+        self,
+        client: httpx.Client,
+        *,
+        namespace: str,
+        policy_name: str,
+    ) -> dict[str, Any]:
+        """Delete a Warden-managed Cilium L7 `CiliumNetworkPolicy` on release/retirement."""
+        if not policy_name.startswith(VIRTUAL_PATCH_POLICY_PREFIX) or not _valid_k8s_name(policy_name):
+            msg = f"Refused deleting non-Warden Cilium policy `{policy_name!r}`."
+            return {"status": "REJECTED", "detail": msg, "result": {"guardrail_rejection": msg}}
+        ns_q = quote(namespace, safe="")
+        pol_q = quote(policy_name, safe="")
+        item_url = f"{self.k8s_api_url}/apis/cilium.io/v2/namespaces/{ns_q}/ciliumnetworkpolicies/{pol_q}"
+        r_del = client.delete(item_url, headers=self._headers())
+        already_absent = r_del.status_code == 404
+        if not already_absent and r_del.status_code not in {200, 202, 204}:
+            r_del.raise_for_status()
+        return {
+            "status": "RELEASED",
+            "detail": (
+                f"Removed Cilium L7 virtual patch `{namespace}/{policy_name}`"
+                + (" (already absent)." if already_absent else ".")
+            ),
+            "result": {
+                "namespace": namespace,
+                "policy_name": policy_name,
+                "already_absent": already_absent,
             },
         }
 
