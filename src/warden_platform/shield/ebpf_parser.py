@@ -48,6 +48,26 @@ _APPROVED_PLATFORM_BINS: frozenset[str] = frozenset(
     }
 )
 _PYTHON_VERSIONED_RE = re.compile(r"^python3(?:\.\d+)*$")
+_BENIGN_WORKER_SHELL_SYNTAX_ARGS_RE = re.compile(
+    r"^-n\s+/tmp/warden-rem-[A-Za-z0-9_.-]+/repo/[A-Za-z0-9_./-]+\.sh$"
+)
+
+
+def _is_benign_worker_shell_syntax_check(
+    *, ns: str, pod_name: str, base: str, parent_bin: str, args: str
+) -> bool:
+    """Allowlist parse-only `sh -n` / `bash -n` syntax checks run by `warden-worker` on temp patches."""
+    if ns != "warden-platform" or not pod_name.startswith("warden-worker-"):
+        return False
+    if base not in {"sh", "bash"}:
+        return False
+    parent_base = Path(parent_bin).name.lower() if parent_bin else ""
+    if parent_base != "warden-worker":
+        return False
+    cleaned_args = " ".join(args.strip().split())
+    if not cleaned_args or ".." in cleaned_args:
+        return False
+    return bool(_BENIGN_WORKER_SHELL_SYNTAX_ARGS_RE.fullmatch(cleaned_args))
 
 _SENSITIVE_PATH_PREFIXES: tuple[str, ...] = (
     "/var/run/secrets/kubernetes.io/",
@@ -113,6 +133,14 @@ def parse_tetragon_event_raw(
         action = str(pe.get("action") or raw.get("action") or "")
 
         if _is_watched_app_ns(ns) and base in _SUSPICIOUS_SHELL_OR_NET_BINS:
+            if _is_benign_worker_shell_syntax_check(
+                ns=ns,
+                pod_name=pod_name,
+                base=base,
+                parent_bin=parent_bin,
+                args=args,
+            ):
+                return None
             return {
                 "kind": "alert",
                 "rule_id": "ebpf-unexpected-exec",
